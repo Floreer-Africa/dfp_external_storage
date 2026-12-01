@@ -3,6 +3,7 @@ import os
 import re
 import io
 import mimetypes
+import redis.exceptions
 import typing as t
 from datetime import timedelta
 from urllib.parse import quote
@@ -32,6 +33,16 @@ DFP_EXTERNAL_STORAGE_URL_SEGMENT_FOR_FILE_LOAD = "file"
 # ones are not, frappe/app.py serves "/private/files/…" ahead of it — so an .html
 # file reaches the renderer without its extension. framework#168.
 DFP_FRAPPE_ROUTER_STRIPPED_SUFFIX = ".html"
+
+
+class DFPStorageUnavailable(frappe.ValidationError):
+	"""The file exists but its storage did not answer (framework#368).
+
+	503 so a client, CDN or crawler retries later instead of recording the file as gone;
+	frappe's ErrorPage resolves the exception's own code, and no public Cache-Control is
+	ever attached to it."""
+
+	http_status_code = 503
 
 
 DFP_EXTERNAL_STORAGE_CONNECTION_FIELDS = [
@@ -608,27 +619,17 @@ class DFPExternalStorageFile(File):
 	def dfp_external_storage_delete_file(self):
 		if not self.dfp_is_s3_remote_file():
 			return
-		# Do not delete if other file docs are using same dfp_external_storage
-		# and dfp_external_storage_s3_key
-		files_using_s3_key = frappe.get_all("File", filters={
-			"dfp_external_storage_s3_key": self.dfp_external_storage_s3_key,
-			"dfp_external_storage": self.dfp_external_storage
-		})
-		if len(files_using_s3_key):
-			return
-		error_msg = _("Error deleting file in remote folder.")
 		# Only delete if connection is enabled
 		if not self.dfp_external_storage_doc or not self.dfp_external_storage_doc.enabled:
+			error_msg = _("Error deleting file in remote folder.")
 			error_extra = _("Write disabled for connection <strong>{}</strong>").format(
 				self.dfp_external_storage_doc.title)
 			frappe.throw(f"{error_msg} {error_extra}")
-		try:
-			self.dfp_external_storage_client.remove_object(
-				bucket_name=self.dfp_external_storage_doc.bucket_name,
-				object_name=self.dfp_external_storage_s3_key)
-		except Exception as e:
-			frappe.log_error(f"{error_msg}: {self.file_name}", message=e)
-			frappe.throw(f"{error_msg} {str(e)}")
+		# After commit, and only while no File row on this bucket still uses the key
+		# (PR-Foundry/framework#338 review): a delete that rolls back keeps its object.
+		dfp_remove_object_after_commit(
+			self.dfp_external_storage_doc, self.dfp_external_storage_client, self.dfp_external_storage_s3_key
+		)
 
 	def dfp_external_storage_download_to_file(self, local_file):
 		"""
@@ -692,7 +693,9 @@ class DFPExternalStorageFile(File):
 
 	def download_to_local_and_remove_remote(self):
 		try:
-			bucket = self.dfp_external_storage_doc.bucket_name
+			storage_doc = self.dfp_external_storage_doc
+			client = self.dfp_external_storage_client
+			bucket = storage_doc.bucket_name
 			key = self.dfp_external_storage_s3_key
 
 			self.dfp_external_storage_s3_key = ""
@@ -702,14 +705,28 @@ class DFPExternalStorageFile(File):
 				self._content = response.read()
 			self.save_file_on_filesystem()
 
-			self.dfp_external_storage_client.remove_object(bucket_name=bucket, object_name=key)
+			# Not inline: a save that fails later, or a sibling row on the same key, would
+			# lose the object (PR-Foundry/framework#338 review).
+			dfp_remove_object_after_commit(storage_doc, client, key)
 		except:
 			error_msg = _("Error downloading and removing file from remote folder.")
 			frappe.log_error(title=f"{error_msg}: {self.file_name}")
 			frappe.throw(error_msg)
 
 	def validate_file_on_disk(self):
-		return True if self.dfp_is_s3_remote_file() else super(DFPExternalStorageFile, self).validate_file_on_disk()
+		if self.dfp_is_s3_remote_file() or self.dfp_leaving_external_storage():
+			return True
+		return super(DFPExternalStorageFile, self).validate_file_on_disk()
+
+	def dfp_leaving_external_storage(self):
+		"""The storage was cleared on a stored file, which is still remote until
+		hook_file_before_save (case 2) downloads it. That hook runs after validate,
+		so without this the disk check refuses every move back to local disk on a
+		site with no fallback storage (PR-Foundry/framework#338)."""
+		if not self.dfp_external_storage_s3_key or self.dfp_external_storage:
+			return False
+		previous = self.get_doc_before_save()
+		return bool(previous and previous.get("dfp_external_storage"))
 
 	def exists_on_disk(self):
 		return False if self.dfp_is_s3_remote_file() else super(DFPExternalStorageFile, self).exists_on_disk()
@@ -781,28 +798,43 @@ class DFPExternalStorageFile(File):
 		return self.dfp_external_storage_client.presigned_get_object(bucket_name=self.dfp_external_storage_doc.bucket_name, object_name=self.dfp_external_storage_s3_key, expires=self.dfp_external_storage_doc.setting_presigned_url_expiration)
 
 
-def dfp_remove_object_after_commit(previous):
-	"""Remove ``previous``'s object from its bucket once the move is committed (Floreer-Africa/framework#286).
+def dfp_remove_object_after_commit(storage_doc, client, key):
+	"""Remove a File's object from its bucket once the transaction commits (Floreer-Africa/framework#286).
 
-	Removing it inline deleted the object before the transaction committed, so a
-	save that failed later left the row pointing at a key that no longer existed.
-	It also ignored other File rows on the same bucket and key: choosing an
-	existing library image creates exactly such a copy, and every copy's image
-	broke. Checked at commit time, so a sibling repointed in the same transaction
-	does not keep the object alive.
+	Every path that drops an object (a move to another storage, a move back to local
+	disk, a delete) goes through here. Removing it inline deleted the object before
+	the transaction committed, so a save or delete that failed later left a row
+	pointing at a key that no longer existed. It also ignored other File rows on the
+	same bucket and key: choosing an existing library image creates exactly such a
+	copy, and every copy's image broke.
+
+	Siblings are matched by bucket, not by storage name: two storages can point at one
+	bucket (folder routing makes that natural), and an object moved between them is the
+	same object (PR-Foundry/framework#338 review). Checked at commit time, so a sibling
+	repointed in the same transaction does not keep the object alive.
+
+	Args:
+	    storage_doc: the storage the object is in, read before the File was repointed.
+	    client: that storage's S3 client.
+	    key: the object's S3 key.
 	"""
-	storage = previous.dfp_external_storage
-	key = previous.dfp_external_storage_s3_key
-	bucket = previous.dfp_external_storage_doc.bucket_name
-	client = previous.dfp_external_storage_client
+	if not key or not storage_doc:
+		return
+	bucket = storage_doc.bucket_name
+	endpoint = storage_doc.endpoint
 
 	def remove():
-		if frappe.db.exists("File", {"dfp_external_storage": storage, "dfp_external_storage_s3_key": key}):
+		same_bucket = frappe.get_all(
+			"DFP External Storage", filters={"bucket_name": bucket, "endpoint": endpoint}, pluck="name"
+		) or [storage_doc.name]
+		if frappe.db.exists(
+			"File", {"dfp_external_storage": ["in", same_bucket], "dfp_external_storage_s3_key": key}
+		):
 			return
 		try:
 			client.remove_object(bucket_name=bucket, object_name=key)
 		except Exception:
-			frappe.log_error(title=f"Error removing moved file from previous remote: {key}")
+			frappe.log_error(title=f"Error removing file from remote: {key}")
 
 	frappe.db.after_commit.add(remove)
 
@@ -832,6 +864,10 @@ def hook_file_before_save(doc, method):
 
 	# MODIFY "File": Case 2: Existent remote file + no storage selected => download to local + remove from remote
 	elif previous.dfp_external_storage and not doc.dfp_external_storage:
+		# The privacy this save sets, not the one it had: File.handle_is_private_changed skips
+		# a remote file, so ticking Is Private in the same save would otherwise land the file
+		# in public/files, served with no permission check (PR-Foundry/framework#338 review).
+		previous.is_private = doc.is_private
 		previous.download_to_local_and_remove_remote()
 		doc.file_url = previous.file_url # << contains local file path downloaded
 		doc.dfp_external_storage_s3_key = ""
@@ -842,6 +878,7 @@ def hook_file_before_save(doc, method):
 			# MODIFY "File": Case 3.1.: new remote + not allowed doctype => download to local + remove old remote
 			# TODO: Maybe we should left in old remote?? and we should check if old remote allows the doctype??
 			if doc.dfp_external_storage_ignored_doctypes():
+				previous.is_private = doc.is_private
 				previous.download_to_local_and_remove_remote()
 				doc.file_url = previous.file_url # << contains local file path downloaded
 				doc.dfp_external_storage_s3_key = ""
@@ -860,7 +897,11 @@ def hook_file_before_save(doc, method):
 					)
 				# New s3 key => update "file_url"
 				doc.file_url = doc._remote_file_local_path_get()
-				dfp_remove_object_after_commit(previous)
+				dfp_remove_object_after_commit(
+					previous.dfp_external_storage_doc,
+					previous.dfp_external_storage_client,
+					previous.dfp_external_storage_s3_key,
+				)
 		except:
 			error_msg = _("Error putting file from one remote to another.")
 			frappe.log_error(f"{error_msg}: {doc.file_name}")
@@ -880,8 +921,50 @@ def dfp_forget_cached_file(name:str):
 	row and re-caches the old public copy. The second clear, after the commit, closes it.
 	"""
 	cache_key = f"{DFP_EXTERNAL_STORAGE_PUBLIC_CACHE_PREFIX}{name}"
-	frappe.cache().delete_value(cache_key)
-	frappe.db.after_commit.add(lambda: frappe.cache().delete_value(cache_key))
+
+	def forget():
+		# Bump the generation first: a request that loaded the file before this point then
+		# finds it moved and does not write its (possibly stale) response back.
+		dfp_cache_generation_bump(name)
+		frappe.cache().delete_value(cache_key)
+
+	forget()
+	frappe.db.after_commit.add(forget)
+
+
+def dfp_cache_generation_key(name:str) -> str:
+	"""Redis key counting how often File `name` was forgotten (PR-Foundry/framework#332 re-review).
+
+	A request that loaded the old public row before a commit could otherwise write its response
+	into the cache after the after-commit clear, and that stale copy would then be served with no
+	permission check until it expired. file() reads the generation before loading the file and
+	writes the cache only if it is unchanged.
+	"""
+	return f"{DFP_EXTERNAL_STORAGE_PUBLIC_CACHE_PREFIX}generation:{name}"
+
+
+# Raw Redis on the site-prefixed key: frappe's get_value pickles and keeps a request-local copy,
+# so a second read in the same request would always agree with the first. Unlike get_value, raw
+# calls do not swallow a lost Redis, so both helpers do: an unreachable cache must not 500 every
+# /file/ request or fail File saves (framework#332 review).
+def dfp_cache_generation(name:str) -> int | None:
+	"""The file's generation, or None when Redis cannot be read (then nothing is cached)."""
+	cache = frappe.cache()
+	try:
+		return int(cache.get(cache.make_key(dfp_cache_generation_key(name))) or 0)
+	except redis.exceptions.ConnectionError:
+		return None
+
+
+def dfp_cache_generation_bump(name:str):
+	cache = frappe.cache()
+	key = cache.make_key(dfp_cache_generation_key(name))
+	try:
+		cache.incr(key)
+		cache.expire(key, 60 * 60 * 24)  # outlives any request that could still be loading the file
+	except redis.exceptions.ConnectionError:
+		# No Redis, no cached copy to protect: the delete that follows is a no-op too.
+		pass
 
 
 def hook_file_on_update(doc, method):
@@ -998,7 +1081,13 @@ def file(name:str, file:str):
 
 	cache_key = f"{DFP_EXTERNAL_STORAGE_PUBLIC_CACHE_PREFIX}{name}"
 
+	generation = dfp_cache_generation(name)
 	response_values = frappe.cache().get_value(cache_key)
+	# A copy written by a request that loaded the file before it was forgotten carries the old
+	# generation: the check before the write and the write itself are two steps, so a forget can
+	# land between them. Treat such a copy as a miss (framework#332 review).
+	if response_values and (generation is None or response_values.get("generation", 0) != generation):
+		response_values = None
 	cache_hit = bool(response_values)
 	if cache_hit and not any(h[0] == "Cache-Control" for h in response_values.get("headers", [])):
 		# Only public files are ever cached here; an entry written before
@@ -1032,10 +1121,16 @@ def file(name:str, file:str):
 				response_values["headers"].append(("Content-Length", doc.dfp_file_size))
 		except frappe.Redirect:
 			raise
-		except:
+		except Exception:
+			# The file EXISTS here (the File row was found and matched above); the storage
+			# failed. Falling through to "not found" made a read timeout look like a deleted
+			# file, and the 404 got cached and indexed (framework#368). Raised before the
+			# Cache-Control and Redis write below, so a failure is never cached.
 			frappe.log_error(f"Error obtaining remote file content: {name}/{file}")
+			raise DFPStorageUnavailable(_("This file is temporarily unavailable. Please try again shortly."))
 
 		if "response" not in response_values or not response_values["response"]:
+			# The storage answered with nothing: no content, not an outage.
 			raise frappe.PageDoesNotExistError()
 
 		if doc.dfp_mime_type_guess_by_file_name:
@@ -1049,12 +1144,14 @@ def file(name:str, file:str):
 				doc.dfp_external_storage_doc.setting_cache_expiration_secs)))
 		response_values["status"] = 200
 
-		if doc.dfp_is_cacheable():
+		# Not if the file was forgotten while this request loaded it (framework#332 re-review).
+		if doc.dfp_is_cacheable() and generation is not None and dfp_cache_generation(name) == generation:
 			frappe.cache().set_value(key=cache_key,
-				val=response_values,
+				val={**response_values, "generation": generation},
 				expires_in_sec=doc.dfp_external_storage_doc.setting_cache_expiration_secs)
 
 	if "status" in response_values and response_values["status"] == 200:
+		response_values.pop("generation", None)
 		return Response(**response_values)
 
 	raise frappe.PageDoesNotExistError()
